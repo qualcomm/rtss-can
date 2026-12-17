@@ -766,7 +766,7 @@ static int convert_socketcan_to_mailbox_packet(const struct canfd_frame *frame,
 	memset(packet, 0, sizeof(*packet));
 
 	/* Check if this is a CAN-FD frame or classical CAN frame */
-	is_canfd = (nbytes == sizeof(struct canfd_frame)) && (frame->flags & CANFD_BRS);
+	is_canfd = (nbytes == CANFD_MTU);
 
 	if (!is_canfd) {
 		/* For now, accept classical CAN frames but log a warning */
@@ -796,7 +796,8 @@ static int convert_socketcan_to_mailbox_packet(const struct canfd_frame *frame,
 	/* Convert CAN-FD specific flags */
 	packet->data.can_msg.brs = (frame->flags & CANFD_BRS) ? true : false;
 	packet->data.can_msg.esi = (frame->flags & CANFD_ESI) ? true : false;
-	packet->data.can_msg.fd_flags = frame->flags;
+	/* Preserve explicit FD type even when older kernels omit CANFD_FDF. */
+	packet->data.can_msg.fd_flags = is_canfd ? (frame->flags | CANFD_FDF) : 0;
 
 	/* Convert data length (CAN-FD supports up to 64 bytes) */
 	if (frame->len > CAN_MAILBOX_MAX_DATA_LEN) {
@@ -915,13 +916,15 @@ static int ConvertMailboxPacketToSocketcan(const struct can_mb_packet *pPacket,
 	if (pPacket->data.can_msg.ext_id)
 		pFrame->can_id |= CAN_EFF_FLAG;
 
-	/* Convert CAN-FD specific flags */
-	pFrame->flags = 0;
-	if (pPacket->data.can_msg.brs)
-		pFrame->flags |= CANFD_BRS;
+	/* Convert CAN-FD specific flags only for CAN-FD frames. */
+	if (pPacket->data.can_msg.fd_flags & CANFD_FDF) {
+		pFrame->flags = CANFD_FDF;
+		if (pPacket->data.can_msg.brs)
+			pFrame->flags |= CANFD_BRS;
 
-	if (pPacket->data.can_msg.esi)
-		pFrame->flags |= CANFD_ESI;
+		if (pPacket->data.can_msg.esi)
+			pFrame->flags |= CANFD_ESI;
+	}
 
 	/* Convert data length */
 	if (pPacket->data.can_msg.len > CAN_MAILBOX_MAX_DATA_LEN) {

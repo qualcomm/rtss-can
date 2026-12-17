@@ -221,10 +221,10 @@ void log_canfd_frame(enum log_level level, const struct canfd_frame *frame,
 	}
 
 	log_message(level, "CANFD_FRAME",
-		    "%s[%d] ID:0x%03X LEN:%d BRS:%d ESI:%d Data:[%s]",
+		    "%s[%d] ID:0x%03X LEN:%d BRS:%d ESI:%d FD_FLAGS:0x%02X Data:[%s]",
 		    direction, controller_id, frame->can_id & CAN_EFF_MASK,
 		    frame->len, (frame->flags & CANFD_BRS) ? 1 : 0,
-		    (frame->flags & CANFD_ESI) ? 1 : 0, data_str);
+		    (frame->flags & CANFD_ESI) ? 1 : 0, frame->flags, data_str);
 }
 
 /*
@@ -237,10 +237,11 @@ void log_mailbox_packet(enum log_level level, const struct can_mb_packet *packet
 		return;
 
 	log_message(level, "MB_PACKET",
-		    "%s[%s] Ctrl:%d Cmd:%d HTH:%d ID:0x%03X Len:%d",
+		    "%s[%s] Ctrl:%d Cmd:%d HTH:%d ID:0x%03X Len:%d FD_FLAGS:0x%02X BRS:%d ESI:%d",
 		    direction, interface, packet->controller_id, packet->cmd,
 		    packet->hth_object, packet->data.can_msg.mid,
-		    packet->data.can_msg.len);
+		    packet->data.can_msg.len, packet->data.can_msg.fd_flags,
+		    packet->data.can_msg.brs, packet->data.can_msg.esi);
 }
 
 /*
