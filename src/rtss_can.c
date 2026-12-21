@@ -989,6 +989,60 @@ static int ConvertMailboxPacketToSocketcan(const struct can_mb_packet *pPacket,
 	return 0;
 }
 
+static const char *mailbox_error_type_name(enum can_mb_error_msg_type type)
+{
+	switch (type) {
+	case CAN_MSG_TYPE_PROTO_ERR:
+		return "protocol";
+	case CAN_MSG_TYPE_FUSA_ERR:
+		return "functional-safety";
+	case CAN_MSG_TYPE_PASSIVE_ERR:
+		return "error-passive";
+	case CAN_MSG_TYPE_BUS_OFF_ERR:
+		return "bus-off";
+	default:
+		return "unknown";
+	}
+}
+
+static const char *can_protocol_error_name(enum can_error_type error)
+{
+	switch (error) {
+	case CAN_ERROR_BIT_MONITORING1:
+		return "bit-monitoring-recessive";
+	case CAN_ERROR_BIT_MONITORING0:
+		return "bit-monitoring-dominant";
+	case CAN_ERROR_BIT:
+		return "bit";
+	case CAN_ERROR_CHECK_ACK_FAILED:
+		return "ack-failed";
+	case CAN_ERROR_ACK_DELIMITER:
+		return "ack-delimiter";
+	case CAN_ERROR_ARBITRATION_LOST:
+		return "arbitration-lost";
+	case CAN_ERROR_OVERLOAD:
+		return "overload";
+	case CAN_ERROR_CHECK_FORM_FAILED:
+		return "form";
+	case CAN_ERROR_CHECK_STUFFING_FAILED:
+		return "stuffing";
+	case CAN_ERROR_CHECK_CRC_FAILED:
+		return "crc";
+	case CAN_ERROR_BUS_LOCK:
+		return "bus-lock";
+	default:
+		return "unknown";
+	}
+}
+
+static const char *mailbox_error_name(const struct can_mb_error *error)
+{
+	if (error->error_msg_type == CAN_MSG_TYPE_PROTO_ERR)
+		return can_protocol_error_name(error->proto_err_info);
+
+	return mailbox_error_type_name(error->error_msg_type);
+}
+
 static void forward_vcan_frame(int controller_id, const struct canfd_frame *frame)
 {
 	ssize_t size;
@@ -1065,8 +1119,12 @@ static void *RxThreadHandler(void *pArg)
 					     packet->cmd, id);
 				continue;
 			case CAN_MAILBOX_ERROR:
-				LOG_ERROR_MSG("RX_THREAD", "CAN error packet for controller %d",
-					      id);
+				LOG_ERROR_MSG("RX_THREAD",
+					      "CAN %s (ctrl=%d type=%d proto=%d state=%d)",
+					      mailbox_error_name(&packet->data.error), id,
+					      packet->data.error.error_msg_type,
+					      packet->data.error.proto_err_info,
+					      packet->data.error.err_state_info);
 				continue;
 			case CAN_MAILBOX_RX:
 				break;
