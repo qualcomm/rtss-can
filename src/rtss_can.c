@@ -535,6 +535,7 @@ static int initialize_daemon(void)
 {
 	int ret;
 	int i;
+	struct rtss_mb_chan_info info;
 
 	LOG_INFO_MSG("INIT", "Initializing daemon components");
 
@@ -573,6 +574,17 @@ static int initialize_daemon(void)
 		return ret;
 	}
 	LOG_INFO_MSG("INIT", "Shared RTSS RX mailbox init successfully");
+
+	ret = rtss_mb_get_chan_stat(pRxHandle, &info);
+	if (ret < 0) {
+		LOG_ERROR_MSG("INIT", "Failed to inspect RX channel: %d", ret);
+		return ret;
+	}
+	if (info.isz != (int)sizeof(struct can_mb_packet)) {
+		LOG_ERROR_MSG("INIT", "RX item size %d does not match CAN packet size %zu",
+			      info.isz, sizeof(struct can_mb_packet));
+		return -EPROTO;
+	}
 
 	/* Initialize each CAN controller */
 	for (i = 0; i < MAX_CAN_CONTROLLERS; i++) {
@@ -732,7 +744,7 @@ static int initialize_rtss_connection(int controller_id)
 static int process_incoming_can_frame(int controller_id)
 {
 	struct can_controller_state *ctrl = &g_daemon_state.controllers[controller_id];
-	struct canfd_frame frame;
+	struct canfd_frame frame = {0};
 	struct can_mb_packet packet;
 	ssize_t nbytes;
 	int ret;
@@ -745,7 +757,7 @@ static int process_incoming_can_frame(int controller_id)
 		return -err;
 	}
 
-	if (nbytes < (ssize_t)sizeof(struct can_frame)) {
+	if (nbytes != CAN_MTU && nbytes != CANFD_MTU) {
 		LOG_ERROR_MSG("SOCKET", "Received incomplete CAN frame (%zd bytes)", nbytes);
 		return -EMSGSIZE;
 	}
@@ -977,28 +989,40 @@ static int ConvertMailboxPacketToSocketcan(const struct can_mb_packet *pPacket,
 	return 0;
 }
 
+static void forward_vcan_frame(int controller_id, const struct canfd_frame *frame)
+{
+	ssize_t size;
+
+	do {
+		size = write(g_daemon_state.controllers[controller_id].socket_fd, frame,
+			     sizeof(*frame));
+	} while (size < 0 && errno == EINTR && atomic_load(&bRxThreadRunning));
+	if (size < 0) {
+		LOG_SYS_ERROR("RX_THREAD", "Failed to write CAN frame to socket");
+	} else if (size != (ssize_t)sizeof(*frame)) {
+		LOG_WARN_MSG("RX_THREAD", "Partial CAN frame write: %zd of %zu bytes", size,
+			     sizeof(*frame));
+	} else {
+		log_canfd_frame(CAN_LOG_DEBUG, frame, "TX_TO_SOCKETCAN", controller_id);
+	}
+}
+
+/* Shared RX has one reader; mailbox resources are closed only after it joins. */
 static void *RxThreadHandler(void *pArg)
 {
-	struct can_mb_packet packet;
-	struct canfd_frame frame;
-	int ret;
-	int controller_id;
-	struct can_controller_state *ctrl;
-	ssize_t nbytes;
-
+	struct can_mb_packet packets[1];
 	const struct rx_config config = g_daemon_state.rx_config;
+	size_t buffer_size = sizeof(packets);
 
 	(void)pArg;
-
-	LOG_INFO_MSG("RX_THREAD", "RX thread started, listening on shared RTSS RX channel");
-
+	LOG_INFO_MSG("RX_THREAD", "RX thread started (timeout=%d ms)", config.timeout_ms);
 	while (atomic_load(&bRxThreadRunning)) {
-		/* Blocking read; bRxThreadRunning checked after each return */
-		ret = rtss_mb_read_timed(pRxHandle, &packet, sizeof(packet), config.timeout_ms);
+		unsigned int count, i;
+		int ret;
 
+		ret = rtss_mb_read_timed(pRxHandle, packets, buffer_size, config.timeout_ms);
 		if (!atomic_load(&bRxThreadRunning))
 			break;
-
 		if (ret == -EINTR)
 			continue;
 		if (ret == -ETIMEDOUT || ret == -EAGAIN || ret == 0) {
@@ -1006,80 +1030,65 @@ static void *RxThreadHandler(void *pArg)
 				usleep(NONBLOCKING_RX_RETRY_DELAY_US);
 			continue;
 		}
-
 		if (ret < 0) {
-			LOG_ERROR_MSG("RX_THREAD", "Failed to read from RTSS RX mailbox: %d", ret);
+			LOG_ERROR_MSG("RX_THREAD", "Failed to read RX mailbox: %d", ret);
 			usleep(100000);
 			continue;
 		}
-
-		/* Validate controller ID */
-		controller_id = packet.controller_id;
-		if (controller_id < 0 || controller_id >= MAX_CAN_CONTROLLERS) {
-			LOG_ERROR_MSG("RX_THREAD", "Invalid controller ID in RX packet: %d", controller_id);
+		if ((size_t)ret > buffer_size || (size_t)ret % sizeof(packets[0])) {
+			LOG_ERROR_MSG("RX_THREAD", "Invalid mailbox read size: %d (buffer=%zu)",
+				      ret, buffer_size);
 			continue;
 		}
+		count = (unsigned int)((size_t)ret / sizeof(packets[0]));
 
-		ctrl = &g_daemon_state.controllers[controller_id];
+		for (i = 0; i < count && atomic_load(&bRxThreadRunning); i++) {
+			struct can_mb_packet *packet = &packets[i];
+			struct canfd_frame frame;
+			int id = packet->controller_id;
+			struct can_controller_state *ctrl;
 
-		/* Check if controller is enabled */
-		if (!ctrl->is_enabled) {
-			LOG_WARN_MSG("RX_THREAD", "Received packet for disabled controller %d", controller_id);
-			continue;
+			if (id >= MAX_CAN_CONTROLLERS) {
+				LOG_ERROR_MSG("RX_THREAD", "Invalid controller ID: %d", id);
+				continue;
+			}
+			ctrl = &g_daemon_state.controllers[id];
+			if (!ctrl->is_enabled) {
+				LOG_WARN_MSG("RX_THREAD", "Packet for disabled controller %d", id);
+				continue;
+			}
+			log_mailbox_packet(CAN_LOG_DEBUG, packet, "RX_FROM_RTSS", ctrl->vcan_name);
+			switch (packet->cmd) {
+			case CAN_MAILBOX_SD_READY:
+			case CAN_MAILBOX_SET_BAUDRATE:
+				LOG_INFO_MSG("RX_THREAD", "Control packet %d for controller %d",
+					     packet->cmd, id);
+				continue;
+			case CAN_MAILBOX_ERROR:
+				LOG_ERROR_MSG("RX_THREAD", "CAN error packet for controller %d",
+					      id);
+				continue;
+			case CAN_MAILBOX_RX:
+				break;
+			default:
+				LOG_WARN_MSG("RX_THREAD", "Unexpected command %d for controller %d",
+					     packet->cmd, id);
+				continue;
+			}
+			if (ctrl->socket_fd < 0) {
+				LOG_ERROR_MSG("RX_THREAD", "No socket for controller %d", id);
+				continue;
+			}
+			ret = ConvertMailboxPacketToSocketcan(packet, &frame, id);
+			if (ret < 0) {
+				LOG_ERROR_MSG("RX_THREAD",
+					      "Frame conversion failed for controller %d: %d", id,
+					      ret);
+				continue;
+			}
+			forward_vcan_frame(id, &frame);
 		}
-
-		/* Log the received packet */
-		log_mailbox_packet(CAN_LOG_DEBUG, &packet, "RX_FROM_RTSS", ctrl->vcan_name);
-
-		/* Handle different packet command types */
-		switch (packet.cmd) {
-		case CAN_MAILBOX_SD_READY:
-			LOG_INFO_MSG("RX_THREAD", "RTSS MB ready signal received for controller %d", controller_id);
-			continue;  /* Don't forward control packets to SocketCAN */
-
-		case CAN_MAILBOX_ERROR:
-			LOG_ERROR_MSG("RX_THREAD", "Error packet received from RTSS for controller %d", controller_id);
-			/* Could add detailed error logging here if needed */
-			continue;  /* Don't forward error packets to SocketCAN */
-
-		case CAN_MAILBOX_SET_BAUDRATE:
-			LOG_INFO_MSG("RX_THREAD", "Baudrate config received from RTSS for controller %d: %d",
-				     controller_id, packet.data.baudrate);
-			continue;  /* Don't forward config packets to SocketCAN */
-
-		case CAN_MAILBOX_TX:
-			LOG_WARN_MSG("RX_THREAD", "Unexpected TX packet in RX path for controller %d", controller_id);
-			continue;  /* TX packets shouldn't come from RTSS in RX path */
-
-		case CAN_MAILBOX_RX:
-			/* This is actual CAN data - proceed with forwarding */
-			break;
-
-		default:
-			LOG_WARN_MSG("RX_THREAD", "Unknown command type %d from RTSS for controller %d",
-				     packet.cmd, controller_id);
-			continue;
-		}
-
-		/* Convert mailbox packet to SocketCAN frame */
-		ret = ConvertMailboxPacketToSocketcan(&packet, &frame, controller_id);
-		if (ret != 0) {
-			LOG_ERROR_MSG("RX_THREAD", "Failed to convert mailbox packet to SocketCAN frame: %d", ret);
-			continue;
-		}
-
-		/* Send frame to SocketCAN interface */
-		nbytes = write(ctrl->socket_fd, &frame, sizeof(frame));
-		if (nbytes < 0) {
-			LOG_SYS_ERROR("RX_THREAD", "Failed to write CAN frame to socket");
-			continue;
-		}
-
-		/* Log successful transmission */
-		log_canfd_frame(CAN_LOG_DEBUG, &frame, "TX_TO_SOCKETCAN", controller_id);
-		LOG_DEBUG_MSG("RX_THREAD", "Successfully forwarded packet from RTSS to controller %d", controller_id);
 	}
-
 	LOG_INFO_MSG("RX_THREAD", "RX thread exiting");
 	return NULL;
 }
