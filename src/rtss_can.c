@@ -26,7 +26,9 @@
 #include <errno.h>
 #include <limits.h>
 #include <inttypes.h>
+#include <sched.h>
 #include <stdatomic.h>
+#include <sys/resource.h>
 #include <signal.h>
 #include <sys/socket.h>
 #include <sys/ioctl.h>
@@ -92,10 +94,18 @@ struct can_controller_state {
 struct rx_config {
 	int timeout_ms;
 	int batch_tx;
+	int scheduler_change;
+	int rx_cpu;
+	int scheduler_policy;
+	int scheduler_priority;
+	int nice_level;
 };
 
 static const struct rx_config rx_defaults = {
 	.timeout_ms = -1,
+	.scheduler_policy = SCHED_RR,
+	.scheduler_priority = 50,
+	.nice_level = -10,
 };
 
 struct duration_stats {
@@ -205,6 +215,36 @@ static void record_duration(struct duration_stats *stats, uint64_t start, uint64
 	stats->samples++;
 	if (duration > stats->max_ns)
 		stats->max_ns = duration;
+}
+
+static void configure_rx_thread_scheduler(const struct rx_config *config)
+{
+	cpu_set_t cpus;
+	struct sched_param params = {.sched_priority = config->scheduler_priority};
+	int ret;
+
+	if (!config->scheduler_change)
+		return;
+	CPU_ZERO(&cpus);
+	CPU_SET((size_t)config->rx_cpu, &cpus);
+	ret = pthread_setaffinity_np(pthread_self(), sizeof(cpus), &cpus);
+	if (ret)
+		LOG_ERROR_MSG("RX_THREAD", "RX affinity CPU %d failed: %s", config->rx_cpu,
+			      strerror(ret));
+	else
+		LOG_INFO_MSG("RX_THREAD", "RX pinned to CPU %d", config->rx_cpu);
+	if (setpriority(PRIO_PROCESS, 0, config->nice_level) != 0)
+		LOG_ERROR_MSG("RX_THREAD", "RX nice value %d failed: %s", config->nice_level,
+			      strerror(errno));
+	else
+		LOG_INFO_MSG("RX_THREAD", "RX nice value set to %d", config->nice_level);
+	ret = pthread_setschedparam(pthread_self(), config->scheduler_policy, &params);
+	if (ret)
+		LOG_ERROR_MSG("RX_THREAD", "RX SCHED_RR priority %d failed: %s",
+			      config->scheduler_priority, strerror(ret));
+	else
+		LOG_INFO_MSG("RX_THREAD", "RX SCHED_RR priority set to %d",
+			     config->scheduler_priority);
 }
 
 static void sample_rx_occupancy(void)
@@ -1208,6 +1248,7 @@ static void *RxThreadHandler(void *pArg)
 	size_t buffer_size = config.batch_tx ? sizeof(packets) : sizeof(packets[0]);
 
 	(void)pArg;
+	configure_rx_thread_scheduler(&config);
 	LOG_INFO_MSG("RX_THREAD", "RX thread started (timeout=%d ms, batch_tx=%d)",
 		     config.timeout_ms, config.batch_tx);
 	while (atomic_load(&bRxThreadRunning)) {
@@ -1546,10 +1587,33 @@ static int parse_rx_setting(const char *line, struct rx_config *config)
 	} options[] = {
 	    {"timeout_ms", &config->timeout_ms, -1, INT_MAX},
 	    {"batch_tx", &config->batch_tx, 0, 1},
+	    {"scheduler_change", &config->scheduler_change, 0, 1},
+	    {"rx_cpu", &config->rx_cpu, 0, CPU_SETSIZE - 1},
+	    {"scheduler_priority", &config->scheduler_priority, 1, 99},
+	    {"nice_level", &config->nice_level, -20, 19},
 	};
 	size_t i;
 
 	line += strspn(line, " \t");
+	if (!strncmp(line, "scheduler_policy", strlen("scheduler_policy"))) {
+		const char *value = line + strlen("scheduler_policy");
+
+		if (*value != '=' && *value != ' ' && *value != '\t' && *value != '\0' &&
+		    *value != '\n')
+			return 0;
+		value += strspn(value, " \t");
+		if (*value++ != '=')
+			return -EINVAL;
+		value += strspn(value, " \t");
+		if (strncmp(value, "SCHED_RR", strlen("SCHED_RR")))
+			return -EINVAL;
+		value += strlen("SCHED_RR");
+		value += strspn(value, " \t\r\n");
+		if (*value && *value != '#' && *value != ';')
+			return -EINVAL;
+		config->scheduler_policy = SCHED_RR;
+		return 1;
+	}
 	for (i = 0; i < ARRAY_SIZE(options); i++) {
 		const char *value;
 		char *end;
@@ -1710,8 +1774,9 @@ static int load_configuration(const char *config_file)
 		g_daemon_state.active_controllers = previous_active;
 	} else {
 		g_daemon_state.rx_config = requested_rx;
-		LOG_INFO_MSG("CONFIG", "RX settings: timeout=%d ms batch_tx=%d",
-			     requested_rx.timeout_ms, requested_rx.batch_tx);
+		LOG_INFO_MSG("CONFIG", "RX settings: timeout=%d ms batch_tx=%d scheduler_change=%d",
+			     requested_rx.timeout_ms, requested_rx.batch_tx,
+			     requested_rx.scheduler_change);
 	}
 
 	active_controllers = g_daemon_state.active_controllers;
