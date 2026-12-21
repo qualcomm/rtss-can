@@ -55,6 +55,7 @@
 #define INTERFACE_CHECK_INTERVAL_S  5
 #define MAX_RECOVERY_ATTEMPTS   5
 #define NONBLOCKING_RX_RETRY_DELAY_US 100
+#define RX_MAILBOX_ITEMS 10
 #define DEVICE_TREE_MODEL_PATH  "/sys/firmware/devicetree/base/model"
 #define DEVICE_TREE_MODEL_MAX_LEN 256
 #define LEMANS_EVK              "Lemans EVK"
@@ -90,6 +91,7 @@ struct can_controller_state {
 
 struct rx_config {
 	int timeout_ms;
+	int batch_tx;
 };
 
 static const struct rx_config rx_defaults = {
@@ -113,6 +115,13 @@ struct rx_stats {
 	uint64_t conversion_errors, socket_write_errors, socket_partial_writes;
 	uint64_t forwarded_packets, socket_send_calls;
 	struct duration_stats mailbox_call, read_to_vcan;
+};
+
+struct vcan_tx_batch {
+	struct canfd_frame frames[RX_MAILBOX_ITEMS];
+	struct mmsghdr messages[RX_MAILBOX_ITEMS];
+	struct iovec iovecs[RX_MAILBOX_ITEMS];
+	unsigned int count;
 };
 
 /*
@@ -1118,6 +1127,54 @@ static void record_forwarded_frame(const struct canfd_frame *frame, int controll
 	log_canfd_frame(CAN_LOG_DEBUG, frame, "TX_TO_SOCKETCAN", controller_id);
 }
 
+static void send_vcan_batch(int controller_id, struct vcan_tx_batch *batch, uint64_t read_done_ns)
+{
+	struct rx_stats *stats = &g_daemon_state.rx_stats;
+	struct can_controller_state *ctrl = &g_daemon_state.controllers[controller_id];
+	unsigned int sent = 0;
+	unsigned int i;
+	int ret;
+
+	memset(batch->messages, 0, sizeof(batch->messages));
+	for (i = 0; i < batch->count; i++) {
+		batch->iovecs[i].iov_base = &batch->frames[i];
+		batch->iovecs[i].iov_len = sizeof(batch->frames[i]);
+		batch->messages[i].msg_hdr.msg_iov = &batch->iovecs[i];
+		batch->messages[i].msg_hdr.msg_iovlen = 1;
+	}
+	while (sent < batch->count && atomic_load(&bRxThreadRunning)) {
+		uint64_t send_done_ns;
+
+		stats->socket_send_calls++;
+		ret = sendmmsg(ctrl->socket_fd, &batch->messages[sent], batch->count - sent, 0);
+		if (ret < 0) {
+			if (errno == EINTR)
+				continue;
+			stats->socket_write_errors += batch->count - sent;
+			LOG_SYS_ERROR("RX_THREAD", "Failed to send CAN frame batch");
+			return;
+		}
+		if (!ret || (unsigned int)ret > batch->count - sent) {
+			stats->socket_write_errors += batch->count - sent;
+			LOG_ERROR_MSG("RX_THREAD", "Invalid socket batch result: %d", ret);
+			return;
+		}
+		send_done_ns = monotonic_ns();
+		for (i = sent; i < sent + (unsigned int)ret; i++) {
+			if (batch->messages[i].msg_len != sizeof(batch->frames[i])) {
+				stats->socket_partial_writes++;
+				LOG_WARN_MSG("RX_THREAD",
+					     "Partial CAN frame write: %u of %zu bytes",
+					     batch->messages[i].msg_len, sizeof(batch->frames[i]));
+				continue;
+			}
+			record_forwarded_frame(&batch->frames[i], controller_id, read_done_ns,
+					       send_done_ns);
+		}
+		sent += (unsigned int)ret;
+	}
+}
+
 static void forward_vcan_frame(int controller_id, const struct canfd_frame *frame,
 			       uint64_t read_done_ns)
 {
@@ -1144,13 +1201,15 @@ static void forward_vcan_frame(int controller_id, const struct canfd_frame *fram
 /* Shared RX has one reader; mailbox resources are closed only after it joins. */
 static void *RxThreadHandler(void *pArg)
 {
-	struct can_mb_packet packets[1];
+	struct can_mb_packet packets[RX_MAILBOX_ITEMS];
+	struct vcan_tx_batch batches[MAX_CAN_CONTROLLERS];
 	const struct rx_config config = g_daemon_state.rx_config;
 	struct rx_stats *stats = &g_daemon_state.rx_stats;
-	size_t buffer_size = sizeof(packets);
+	size_t buffer_size = config.batch_tx ? sizeof(packets) : sizeof(packets[0]);
 
 	(void)pArg;
-	LOG_INFO_MSG("RX_THREAD", "RX thread started (timeout=%d ms)", config.timeout_ms);
+	LOG_INFO_MSG("RX_THREAD", "RX thread started (timeout=%d ms, batch_tx=%d)",
+		     config.timeout_ms, config.batch_tx);
 	while (atomic_load(&bRxThreadRunning)) {
 		uint64_t read_start_ns, read_done_ns;
 		unsigned int count, i;
@@ -1192,6 +1251,8 @@ static void *RxThreadHandler(void *pArg)
 		count = (unsigned int)((size_t)ret / sizeof(packets[0]));
 		stats->read_packets += count;
 		stats->read_bytes += (unsigned int)ret;
+		if (config.batch_tx)
+			memset(batches, 0, sizeof(batches));
 		for (i = 0; i < count && atomic_load(&bRxThreadRunning); i++) {
 			struct can_mb_packet *packet = &packets[i];
 			struct canfd_frame frame;
@@ -1248,8 +1309,15 @@ static void *RxThreadHandler(void *pArg)
 					      ret);
 				continue;
 			}
-			forward_vcan_frame(id, &frame, read_done_ns);
+			if (config.batch_tx)
+				batches[id].frames[batches[id].count++] = frame;
+			else
+				forward_vcan_frame(id, &frame, read_done_ns);
 		}
+		if (config.batch_tx)
+			for (i = 0; i < MAX_CAN_CONTROLLERS; i++)
+				if (batches[i].count)
+					send_vcan_batch((int)i, &batches[i], read_done_ns);
 	}
 	LOG_INFO_MSG("RX_THREAD", "RX thread exiting");
 	return NULL;
@@ -1477,6 +1545,7 @@ static int parse_rx_setting(const char *line, struct rx_config *config)
 		long min, max;
 	} options[] = {
 	    {"timeout_ms", &config->timeout_ms, -1, INT_MAX},
+	    {"batch_tx", &config->batch_tx, 0, 1},
 	};
 	size_t i;
 
@@ -1641,7 +1710,8 @@ static int load_configuration(const char *config_file)
 		g_daemon_state.active_controllers = previous_active;
 	} else {
 		g_daemon_state.rx_config = requested_rx;
-		LOG_INFO_MSG("CONFIG", "RX settings: timeout=%d ms", requested_rx.timeout_ms);
+		LOG_INFO_MSG("CONFIG", "RX settings: timeout=%d ms batch_tx=%d",
+			     requested_rx.timeout_ms, requested_rx.batch_tx);
 	}
 
 	active_controllers = g_daemon_state.active_controllers;
