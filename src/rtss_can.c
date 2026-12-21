@@ -24,6 +24,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdatomic.h>
 #include <signal.h>
 #include <sys/socket.h>
@@ -52,6 +53,7 @@
 #define RTSS_TIMEOUT_MS         2000
 #define INTERFACE_CHECK_INTERVAL_S  5
 #define MAX_RECOVERY_ATTEMPTS   5
+#define NONBLOCKING_RX_RETRY_DELAY_US 100
 #define DEVICE_TREE_MODEL_PATH  "/sys/firmware/devicetree/base/model"
 #define DEVICE_TREE_MODEL_MAX_LEN 256
 #define LEMANS_EVK              "Lemans EVK"
@@ -85,6 +87,14 @@ struct can_controller_state {
 	int use_txfifo;                         /* Use TxFIFO (1) or TxBuffer (0) for TX */
 };
 
+struct rx_config {
+	int timeout_ms;
+};
+
+static const struct rx_config rx_defaults = {
+	.timeout_ms = -1,
+};
+
 /*
  * @brief Daemon Global State
  *
@@ -101,6 +111,7 @@ struct daemon_state {
 	time_t start_time;                     /* Daemon start time */
 	int total_frames_processed;            /* Statistics counter */
 	int total_errors;                      /* Error counter */
+	struct rx_config rx_config;
 };
 
 /* Global daemon state */
@@ -162,6 +173,7 @@ int main(int argc, char *argv[])
 	memset(&g_daemon_state, 0, sizeof(g_daemon_state));
 	g_daemon_state.running = 1;
 	g_daemon_state.start_time = time(NULL);
+	g_daemon_state.rx_config = rx_defaults;
 	for (i = 0; i < MAX_CAN_CONTROLLERS; i++)
 		g_daemon_state.controllers[i].socket_fd = -1;
 
@@ -974,16 +986,26 @@ static void *RxThreadHandler(void *pArg)
 	struct can_controller_state *ctrl;
 	ssize_t nbytes;
 
+	const struct rx_config config = g_daemon_state.rx_config;
+
 	(void)pArg;
 
 	LOG_INFO_MSG("RX_THREAD", "RX thread started, listening on shared RTSS RX channel");
 
 	while (atomic_load(&bRxThreadRunning)) {
 		/* Blocking read; bRxThreadRunning checked after each return */
-		ret = rtss_mb_read_shared(pRxHandle, &packet, sizeof(packet));
+		ret = rtss_mb_read_timed(pRxHandle, &packet, sizeof(packet), config.timeout_ms);
 
 		if (!atomic_load(&bRxThreadRunning))
 			break;
+
+		if (ret == -EINTR)
+			continue;
+		if (ret == -ETIMEDOUT || ret == -EAGAIN || ret == 0) {
+			if (config.timeout_ms == 0)
+				usleep(NONBLOCKING_RX_RETRY_DELAY_US);
+			continue;
+		}
 
 		if (ret < 0) {
 			LOG_ERROR_MSG("RX_THREAD", "Failed to read from RTSS RX mailbox: %d", ret);
@@ -1240,6 +1262,48 @@ static void print_usage(const char *program_name)
  * @param config_file Configuration file path
  * @return 0 on success, -1 on error (non-fatal - uses defaults)
  */
+/* 0: unrelated key, 1: parsed RX setting, negative: malformed RX setting. */
+static int parse_rx_setting(const char *line, struct rx_config *config)
+{
+	struct {
+		const char *key;
+		int *value;
+		long min, max;
+	} options[] = {
+	    {"timeout_ms", &config->timeout_ms, -1, INT_MAX},
+	};
+	size_t i;
+
+	line += strspn(line, " \t");
+	for (i = 0; i < ARRAY_SIZE(options); i++) {
+		const char *value;
+		char *end;
+		long number;
+		size_t key_len = strlen(options[i].key);
+
+		if (strncmp(line, options[i].key, key_len))
+			continue;
+		value = line + key_len;
+		if (*value != '=' && *value != ' ' && *value != '\t' && *value != '\0' &&
+		    *value != '\n')
+			continue;
+		value += strspn(value, " \t");
+		if (*value++ != '=')
+			return -EINVAL;
+		errno = 0;
+		number = strtol(value, &end, 10);
+		if (end == value || errno == ERANGE || number < options[i].min ||
+		    number > options[i].max)
+			return -EINVAL;
+		end += strspn(end, " \t\r\n");
+		if (*end && *end != '#' && *end != ';')
+			return -EINVAL;
+		*options[i].value = (int)number;
+		return 1;
+	}
+	return 0;
+}
+
 static int load_configuration(const char *config_file)
 {
 	FILE *fp;
@@ -1251,6 +1315,7 @@ static int load_configuration(const char *config_file)
 	int parse_errors = 0;
 	int i;
 	int active_controllers = 0;
+	struct rx_config requested_rx = rx_defaults;
 	int baud_configs[MAX_CAN_CONTROLLERS], txfifo[MAX_CAN_CONTROLLERS];
 	int previous_active = g_daemon_state.active_controllers;
 	int ret;
@@ -1280,6 +1345,16 @@ static int load_configuration(const char *config_file)
 		/* Skip comments and empty lines */
 		if (line[0] == '#' || line[0] == '\n' || line[0] == '[')
 			continue;
+
+		ret = parse_rx_setting(line, &requested_rx);
+		if (ret != 0) {
+			if (ret < 0) {
+				LOG_ERROR_MSG("CONFIG", "Line %d: Invalid RX configuration setting",
+					      line_number);
+				parse_errors++;
+			}
+			continue;
+		}
 
 		/* Parse: controller_X_baudrate=Y */
 		int scan_result = sscanf(line, "controller_%d_baudrate=%d",
@@ -1353,9 +1428,14 @@ static int load_configuration(const char *config_file)
 		return ret;
 
 	if (rx_thread_started) {
+		if (memcmp(&requested_rx, &g_daemon_state.rx_config, sizeof(requested_rx)))
+			LOG_WARN_MSG("CONFIG", "RX setting changes require a daemon restart");
 		if (g_daemon_state.active_controllers != previous_active)
 			LOG_WARN_MSG("CONFIG", "Controller count change requires a daemon restart");
 		g_daemon_state.active_controllers = previous_active;
+	} else {
+		g_daemon_state.rx_config = requested_rx;
+		LOG_INFO_MSG("CONFIG", "RX settings: timeout=%d ms", requested_rx.timeout_ms);
 	}
 
 	active_controllers = g_daemon_state.active_controllers;
