@@ -25,6 +25,7 @@
 #include <unistd.h>
 #include <errno.h>
 #include <limits.h>
+#include <inttypes.h>
 #include <stdatomic.h>
 #include <signal.h>
 #include <sys/socket.h>
@@ -95,6 +96,25 @@ static const struct rx_config rx_defaults = {
 	.timeout_ms = -1,
 };
 
+struct duration_stats {
+	uint64_t total_ns;
+	uint64_t samples;
+	uint64_t max_ns;
+};
+
+/* Written only by RX; read by main after joining RX. */
+struct rx_stats {
+	uint64_t read_calls, read_bytes, read_packets;
+	uint64_t timeouts, interrupts, empty_reads, read_errors, malformed_reads;
+	uint64_t occupancy_queries, occupancy_errors, max_valid_items;
+	int item_size, capacity_items;
+	uint64_t invalid_controller, disabled_controller, unavailable_socket;
+	uint64_t control_packets, error_packets, unexpected_packets, rx_packets;
+	uint64_t conversion_errors, socket_write_errors, socket_partial_writes;
+	uint64_t forwarded_packets, socket_send_calls;
+	struct duration_stats mailbox_call, read_to_vcan;
+};
+
 /*
  * @brief Daemon Global State
  *
@@ -112,6 +132,7 @@ struct daemon_state {
 	int total_frames_processed;            /* Statistics counter */
 	int total_errors;                      /* Error counter */
 	struct rx_config rx_config;
+	struct rx_stats rx_stats;
 };
 
 /* Global daemon state */
@@ -152,7 +173,51 @@ static int parse_command_line(int argc, char *argv[]);
 static int load_configuration(const char *config_file);
 static int select_active_controllers_from_model(void);
 static void *RxThreadHandler(void *pArg);
+static void log_rx_statistics(void);
 static void handle_pending_signals(void);
+
+static uint64_t monotonic_ns(void)
+{
+	struct timespec now;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+		return 0;
+	return (uint64_t)now.tv_sec * 1000000000ULL + (uint64_t)now.tv_nsec;
+}
+
+static void record_duration(struct duration_stats *stats, uint64_t start, uint64_t end)
+{
+	uint64_t duration;
+
+	if (!start || !end || end < start)
+		return;
+	duration = end - start;
+	stats->total_ns += duration;
+	stats->samples++;
+	if (duration > stats->max_ns)
+		stats->max_ns = duration;
+}
+
+static void sample_rx_occupancy(void)
+{
+	struct rtss_mb_chan_info info;
+	struct rx_stats *stats = &g_daemon_state.rx_stats;
+	int ret;
+
+	stats->occupancy_queries++;
+	ret = rtss_mb_get_chan_stat(pRxHandle, &info);
+	if (ret < 0 || info.isz != (int)sizeof(struct can_mb_packet) || info.icnt < 0 ||
+	    info.tsz < info.isz) {
+		stats->occupancy_errors++;
+		if (stats->occupancy_errors == 1)
+			LOG_WARN_MSG("RX_STATS", "RX occupancy sample unavailable or invalid");
+		return;
+	}
+	stats->item_size = info.isz;
+	stats->capacity_items = info.tsz / info.isz;
+	if ((uint64_t)(info.icnt / info.isz) > stats->max_valid_items)
+		stats->max_valid_items = (uint64_t)(info.icnt / info.isz);
+}
 
 /*
  * @brief Main daemon entry point
@@ -1043,21 +1108,36 @@ static const char *mailbox_error_name(const struct can_mb_error *error)
 	return mailbox_error_type_name(error->error_msg_type);
 }
 
-static void forward_vcan_frame(int controller_id, const struct canfd_frame *frame)
+static void record_forwarded_frame(const struct canfd_frame *frame, int controller_id,
+				   uint64_t read_done_ns, uint64_t send_done_ns)
 {
+	struct rx_stats *stats = &g_daemon_state.rx_stats;
+
+	record_duration(&stats->read_to_vcan, read_done_ns, send_done_ns);
+	stats->forwarded_packets++;
+	log_canfd_frame(CAN_LOG_DEBUG, frame, "TX_TO_SOCKETCAN", controller_id);
+}
+
+static void forward_vcan_frame(int controller_id, const struct canfd_frame *frame,
+			       uint64_t read_done_ns)
+{
+	struct rx_stats *stats = &g_daemon_state.rx_stats;
 	ssize_t size;
 
 	do {
+		stats->socket_send_calls++;
 		size = write(g_daemon_state.controllers[controller_id].socket_fd, frame,
 			     sizeof(*frame));
 	} while (size < 0 && errno == EINTR && atomic_load(&bRxThreadRunning));
 	if (size < 0) {
+		stats->socket_write_errors++;
 		LOG_SYS_ERROR("RX_THREAD", "Failed to write CAN frame to socket");
 	} else if (size != (ssize_t)sizeof(*frame)) {
+		stats->socket_partial_writes++;
 		LOG_WARN_MSG("RX_THREAD", "Partial CAN frame write: %zd of %zu bytes", size,
 			     sizeof(*frame));
 	} else {
-		log_canfd_frame(CAN_LOG_DEBUG, frame, "TX_TO_SOCKETCAN", controller_id);
+		record_forwarded_frame(frame, controller_id, read_done_ns, monotonic_ns());
 	}
 }
 
@@ -1066,36 +1146,52 @@ static void *RxThreadHandler(void *pArg)
 {
 	struct can_mb_packet packets[1];
 	const struct rx_config config = g_daemon_state.rx_config;
+	struct rx_stats *stats = &g_daemon_state.rx_stats;
 	size_t buffer_size = sizeof(packets);
 
 	(void)pArg;
 	LOG_INFO_MSG("RX_THREAD", "RX thread started (timeout=%d ms)", config.timeout_ms);
 	while (atomic_load(&bRxThreadRunning)) {
+		uint64_t read_start_ns, read_done_ns;
 		unsigned int count, i;
 		int ret;
 
+		sample_rx_occupancy();
+		read_start_ns = monotonic_ns();
+		stats->read_calls++;
 		ret = rtss_mb_read_timed(pRxHandle, packets, buffer_size, config.timeout_ms);
+		read_done_ns = monotonic_ns();
+		record_duration(&stats->mailbox_call, read_start_ns, read_done_ns);
 		if (!atomic_load(&bRxThreadRunning))
 			break;
-		if (ret == -EINTR)
+		if (ret == -EINTR) {
+			stats->interrupts++;
 			continue;
+		}
 		if (ret == -ETIMEDOUT || ret == -EAGAIN || ret == 0) {
+			if (ret == -ETIMEDOUT)
+				stats->timeouts++;
+			else
+				stats->empty_reads++;
 			if (config.timeout_ms == 0)
 				usleep(NONBLOCKING_RX_RETRY_DELAY_US);
 			continue;
 		}
 		if (ret < 0) {
+			stats->read_errors++;
 			LOG_ERROR_MSG("RX_THREAD", "Failed to read RX mailbox: %d", ret);
 			usleep(100000);
 			continue;
 		}
 		if ((size_t)ret > buffer_size || (size_t)ret % sizeof(packets[0])) {
+			stats->malformed_reads++;
 			LOG_ERROR_MSG("RX_THREAD", "Invalid mailbox read size: %d (buffer=%zu)",
 				      ret, buffer_size);
 			continue;
 		}
 		count = (unsigned int)((size_t)ret / sizeof(packets[0]));
-
+		stats->read_packets += count;
+		stats->read_bytes += (unsigned int)ret;
 		for (i = 0; i < count && atomic_load(&bRxThreadRunning); i++) {
 			struct can_mb_packet *packet = &packets[i];
 			struct canfd_frame frame;
@@ -1103,11 +1199,13 @@ static void *RxThreadHandler(void *pArg)
 			struct can_controller_state *ctrl;
 
 			if (id >= MAX_CAN_CONTROLLERS) {
+				stats->invalid_controller++;
 				LOG_ERROR_MSG("RX_THREAD", "Invalid controller ID: %d", id);
 				continue;
 			}
 			ctrl = &g_daemon_state.controllers[id];
 			if (!ctrl->is_enabled) {
+				stats->disabled_controller++;
 				LOG_WARN_MSG("RX_THREAD", "Packet for disabled controller %d", id);
 				continue;
 			}
@@ -1115,10 +1213,12 @@ static void *RxThreadHandler(void *pArg)
 			switch (packet->cmd) {
 			case CAN_MAILBOX_SD_READY:
 			case CAN_MAILBOX_SET_BAUDRATE:
+				stats->control_packets++;
 				LOG_INFO_MSG("RX_THREAD", "Control packet %d for controller %d",
 					     packet->cmd, id);
 				continue;
 			case CAN_MAILBOX_ERROR:
+				stats->error_packets++;
 				LOG_ERROR_MSG("RX_THREAD",
 					      "CAN %s (ctrl=%d type=%d proto=%d state=%d)",
 					      mailbox_error_name(&packet->data.error), id,
@@ -1127,28 +1227,66 @@ static void *RxThreadHandler(void *pArg)
 					      packet->data.error.err_state_info);
 				continue;
 			case CAN_MAILBOX_RX:
+				stats->rx_packets++;
 				break;
 			default:
+				stats->unexpected_packets++;
 				LOG_WARN_MSG("RX_THREAD", "Unexpected command %d for controller %d",
 					     packet->cmd, id);
 				continue;
 			}
 			if (ctrl->socket_fd < 0) {
+				stats->unavailable_socket++;
 				LOG_ERROR_MSG("RX_THREAD", "No socket for controller %d", id);
 				continue;
 			}
 			ret = ConvertMailboxPacketToSocketcan(packet, &frame, id);
 			if (ret < 0) {
+				stats->conversion_errors++;
 				LOG_ERROR_MSG("RX_THREAD",
 					      "Frame conversion failed for controller %d: %d", id,
 					      ret);
 				continue;
 			}
-			forward_vcan_frame(id, &frame);
+			forward_vcan_frame(id, &frame, read_done_ns);
 		}
 	}
 	LOG_INFO_MSG("RX_THREAD", "RX thread exiting");
 	return NULL;
+}
+
+static void log_rx_statistics(void)
+{
+	const struct rx_stats *s = &g_daemon_state.rx_stats;
+	const struct duration_stats *read = &s->mailbox_call, *forward = &s->read_to_vcan;
+
+	LOG_ERROR_MSG("RX_STATS",
+		      "mailbox: calls=%" PRIu64 " packets=%" PRIu64 " bytes=%" PRIu64
+		      " timeouts=%" PRIu64 " interrupts=%" PRIu64 " empty=%" PRIu64
+		      " errors=%" PRIu64 " malformed=%" PRIu64,
+		      s->read_calls, s->read_packets, s->read_bytes, s->timeouts, s->interrupts,
+		      s->empty_reads, s->read_errors, s->malformed_reads);
+	LOG_ERROR_MSG("RX_STATS",
+		      "occupancy: item_size=%d capacity_items=%d max_sampled_items=%" PRIu64
+		      " queries=%" PRIu64 " errors=%" PRIu64 " eventfd_notifications=unavailable",
+		      s->item_size, s->capacity_items, s->max_valid_items, s->occupancy_queries,
+		      s->occupancy_errors);
+	LOG_ERROR_MSG("RX_STATS",
+		      "forwarding: rx=%" PRIu64 " forwarded=%" PRIu64 " invalid=%" PRIu64
+		      " disabled=%" PRIu64 " no_socket=%" PRIu64 " control=%" PRIu64
+		      " error=%" PRIu64 " unexpected=%" PRIu64 " convert_errors=%" PRIu64
+		      " write_errors=%" PRIu64 " partial_writes=%" PRIu64 " socket_calls=%" PRIu64,
+		      s->rx_packets, s->forwarded_packets, s->invalid_controller,
+		      s->disabled_controller, s->unavailable_socket, s->control_packets,
+		      s->error_packets, s->unexpected_packets, s->conversion_errors,
+		      s->socket_write_errors, s->socket_partial_writes, s->socket_send_calls);
+	LOG_ERROR_MSG("RX_TIMING",
+		      "mailbox_call_including_wait: avg_ns=%" PRIu64 " max_ns=%" PRIu64
+		      " samples=%" PRIu64 "; read_return_to_socket: avg_ns=%" PRIu64
+		      " max_ns=%" PRIu64 " samples=%" PRIu64 "; internal_libmb_timing=unavailable",
+		      read->samples ? read->total_ns / read->samples : 0, read->max_ns,
+		      read->samples, forward->samples ? forward->total_ns / forward->samples : 0,
+		      forward->max_ns, forward->samples);
 }
 
 /*
@@ -1223,6 +1361,7 @@ static void cleanup_daemon(void)
 		}
 		rx_thread_started = false;
 		LOG_INFO_MSG("CLEANUP", "RX thread stopped");
+		log_rx_statistics();
 	}
 
 	/* Close shared RTSS mailbox handles */
