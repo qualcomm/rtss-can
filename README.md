@@ -88,18 +88,44 @@ The daemon source currently loads configuration from:
 
 Before running the daemon, ensure that a configuration file exists at the runtime path above unless the source is changed to use a different path.
 
-The provided configuration has:
-
-```ini README.md
-active_controllers=0
-```
-
-With zero active controllers, the daemon exits during initialization. Set `active_controllers` to a value from `1` to `8` to enable controllers.
-
 The current parser in `rtss_can.c` applies these values:
 
-- `active_controllers=N`
 - `controller_X_baudrate=Y`
+- `controller_X_txfifo=Y`
+- `timeout_ms=N`
+- `batch_tx=0|1`
+- `scheduler_change=0|1`
+- `rx_cpu=N`, `scheduler_policy=SCHED_RR`, `scheduler_priority=N`, `nice_level=N`
+
+The RX mailbox timeout defaults to `-1` (blocking indefinitely). Set it to `0`
+for non-blocking reads, or a positive number for a timeout in milliseconds.
+Empty non-blocking reads wait 100 microseconds before retrying; normal timeouts
+and interruptions are not logged as mailbox failures. All RX settings require a
+daemon restart; SIGHUP keeps running RX settings unchanged while reloading baud
+and TxFIFO settings.
+
+Batching defaults to off. With `batch_tx=1`, the daemon requests up to ten
+mailbox packets, groups valid frames by controller, and forwards each group with
+`sendmmsg()`. It preserves frame order within each controller and handles partial
+batch completion without resending completed frames.
+
+Scheduler tuning defaults to off. With `scheduler_change=1`, RX applies affinity
+to `rx_cpu` (default 0), nice level (default -10), and SCHED_RR priority (default
+50). Priority must be 1–99, nice level -20–19, and CPU index below CPU_SETSIZE.
+Permission or unavailable-CPU failures are logged and the daemon continues.
+
+After RX joins during shutdown, `RX_STATS` and `RX_TIMING` summaries report
+mailbox reads, packet categories, forwarding failures/successes, socket calls,
+maximum sampled occupancy, and average/max durations. Mailbox-call duration
+includes waiting; forwarding latency starts when the mailbox API returns.
+Exact eventfd notification counts and internal LibMB timing are unavailable
+through the public mailbox API and are explicitly labelled unavailable.
+These counters do not establish producer-side packet loss, and cancellation
+can leave an in-flight operation uncounted.
+
+Invalid mailbox read sizes and short SocketCAN writes are rejected. CAN error
+notifications include protocol/FuSa/passive/bus-off names and numeric details.
+Debug macros remain available in Release builds and obey runtime log filtering.
 
 Other keys in `src/rtss_can.conf` document intended settings, but the current parser does not apply them.
 
