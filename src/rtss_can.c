@@ -24,6 +24,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <errno.h>
+#include <stdatomic.h>
 #include <signal.h>
 #include <sys/socket.h>
 #include <sys/ioctl.h>
@@ -111,7 +112,10 @@ static struct rtss_mb_handle *pRxHandle;
 
 /* RX thread for receiving data from RTSS */
 static pthread_t RxThreadHandle;
-static volatile int bRxThreadRunning;
+static atomic_int bRxThreadRunning;
+static bool rx_thread_started;
+static volatile sig_atomic_t shutdown_requested;
+static volatile sig_atomic_t reload_requested;
 
 /* Function prototypes */
 static int initialize_daemon(void);
@@ -137,6 +141,7 @@ static int parse_command_line(int argc, char *argv[]);
 static int load_configuration(const char *config_file);
 static int select_active_controllers_from_model(void);
 static void *RxThreadHandler(void *pArg);
+static void handle_pending_signals(void);
 
 /*
  * @brief Main daemon entry point
@@ -157,6 +162,8 @@ int main(int argc, char *argv[])
 	memset(&g_daemon_state, 0, sizeof(g_daemon_state));
 	g_daemon_state.running = 1;
 	g_daemon_state.start_time = time(NULL);
+	for (i = 0; i < MAX_CAN_CONTROLLERS; i++)
+		g_daemon_state.controllers[i].socket_fd = -1;
 
 	/* Parse command line arguments */
 	if (parse_command_line(argc, argv) != 0)
@@ -198,6 +205,10 @@ int main(int argc, char *argv[])
 		struct timeval timeout;
 		fd_set read_fds_copy;
 		int select_ret;
+
+		handle_pending_signals();
+		if (!g_daemon_state.running)
+			break;
 
 		/* Copy file descriptor set for select() */
 		read_fds_copy = g_daemon_state.read_fds;
@@ -272,7 +283,7 @@ static int setup_can_gateway(void)
 		snprintf(command, sizeof(command), "modprobe %s 2>/dev/null", modules[i]);
 		if (system(command) != 0) {
 			LOG_WARN_MSG("GATEWAY", "Failed to load module %s (may already be loaded)", modules[i]);
-			return -1;
+			return -EIO;
 		}
 	}
 
@@ -280,7 +291,7 @@ static int setup_can_gateway(void)
 	ret = create_user_vcan_interfaces(0);
 	if (ret != 0) {
 		LOG_ERROR_MSG("GATEWAY", "Failed to create user VCAN interfaces");
-		return -1;
+		return ret;
 	}
 
 	/* Create daemon VCAN interfaces using vcan_base_index for enabled controllers.
@@ -295,14 +306,14 @@ static int setup_can_gateway(void)
 	ret = create_user_vcan_interfaces(vcan_base_idx);
 	if (ret != 0) {
 		LOG_ERROR_MSG("GATEWAY", "Failed to create daemon VCAN interface");
-		return -1;
+		return ret;
 	}
 
 	/* Setup gateway rules (now both user and daemon vcan nodes exist) */
 	ret = setup_gateway_rules();
 	if (ret != 0) {
 		LOG_ERROR_MSG("GATEWAY", "Failed to setup gateway rules");
-		return -1;
+		return ret;
 	}
 
 	LOG_INFO_MSG("GATEWAY", "CAN gateway setup completed successfully");
@@ -355,7 +366,7 @@ static int create_user_vcan_interfaces(int idx)
 			if (ret != 0) {
 				LOG_ERROR_MSG("GATEWAY", "Failed to create interface %s",
 					      interface_name);
-				return -1;
+				return -EIO;
 			}
 
 			LOG_INFO_MSG("GATEWAY", "Created interface %s", interface_name);
@@ -367,7 +378,7 @@ static int create_user_vcan_interfaces(int idx)
 
 		if (ret != 0) {
 			LOG_ERROR_MSG("GATEWAY", "Failed to bring up interface %s", interface_name);
-			return -1;
+			return -EIO;
 		}
 
 		created_count++;
@@ -396,7 +407,8 @@ static int setup_gateway_rules(void)
 	LOG_INFO_MSG("GATEWAY", "Setting up bidirectional gateway rules for enabled controllers");
 
 	/* Clear any existing gateway rules */
-	(void)system("cangw -F >/dev/null 2>&1");
+	if (system("cangw -F >/dev/null 2>&1") != 0)
+		LOG_DEBUG_MSG("GATEWAY", "Best-effort gateway command failed");
 
 	/* Setup bidirectional rules for each enabled controller */
 	for (i = 0; i < MAX_CAN_CONTROLLERS; i++) {
@@ -456,7 +468,8 @@ static int cleanup_can_gateway(void)
 
 	/* Remove all gateway rules */
 	LOG_INFO_MSG("GATEWAY", "Removing gateway rules");
-	(void)system("cangw -F >/dev/null 2>&1");
+	if (system("cangw -F >/dev/null 2>&1") != 0)
+		LOG_DEBUG_MSG("GATEWAY", "Best-effort gateway command failed");
 
 	/* Bring down and remove interfaces for enabled controllers only */
 	LOG_INFO_MSG("GATEWAY", "Bringing down VCAN interfaces for enabled controllers");
@@ -472,17 +485,21 @@ static int cleanup_can_gateway(void)
 
 		/* Bring down user interface (vcan0-7) */
 		snprintf(command, sizeof(command), "ip link set down vcan%d 2>/dev/null", i);
-		(void)system(command);
+		if (system(command) != 0)
+			LOG_DEBUG_MSG("GATEWAY", "Best-effort gateway command failed");
 		snprintf(command, sizeof(command), "ip link delete vcan%d 2>/dev/null", i);
-		(void)system(command);
+		if (system(command) != 0)
+			LOG_DEBUG_MSG("GATEWAY", "Best-effort gateway command failed");
 
 		/* Bring down daemon interface (vcan8-15) */
 		snprintf(command, sizeof(command), "ip link set down vcan%d 2>/dev/null",
 			 ctrl->vcan_base_index + i);
-		(void)system(command);
+		if (system(command) != 0)
+			LOG_DEBUG_MSG("GATEWAY", "Best-effort gateway command failed");
 		snprintf(command, sizeof(command), "ip link delete vcan%d 2>/dev/null",
 			 ctrl->vcan_base_index + i);
-		(void)system(command);
+		if (system(command) != 0)
+			LOG_DEBUG_MSG("GATEWAY", "Best-effort gateway command failed");
 
 		LOG_DEBUG_MSG("GATEWAY", "Cleaned up interfaces for controller vcan%d, vcan%d",
 			      i, i, ctrl->vcan_base_index + i);
@@ -513,14 +530,14 @@ static int initialize_daemon(void)
 	if (g_daemon_state.active_controllers == 0) {
 		LOG_FATAL_MSG("INIT", "No active controllers configured (active_controllers=0)");
 		LOG_FATAL_MSG("INIT", "Daemon requires at least 1 active controller to start");
-		return -1;
+		return -ENODEV;
 	}
 
 	/* Setup CAN gateway first */
 	ret = setup_can_gateway();
 	if (ret != 0) {
 		LOG_ERROR_MSG("INIT", "Failed to setup CAN gateway");
-		return -1;
+		return ret;
 	}
 
 	/* Initialize file descriptor set */
@@ -532,7 +549,7 @@ static int initialize_daemon(void)
 	ret = rtss_mb_init_shared_tx(&pTxHandle);
 	if (ret != 0) {
 		LOG_ERROR_MSG("INIT", "Failed to init shared RTSS TX mailbox: %d", ret);
-		return -1;
+		return ret;
 	}
 	LOG_INFO_MSG("INIT", "Shared RTSS TX mailbox init successfully");
 
@@ -541,22 +558,9 @@ static int initialize_daemon(void)
 	ret = rtss_mb_init_shared_rx(&pRxHandle);
 	if (ret != 0) {
 		LOG_ERROR_MSG("INIT", "Failed to init shared RTSS RX mailbox: %d", ret);
-		rtss_mb_close_shared(&pTxHandle);
-		return -1;
+		return ret;
 	}
 	LOG_INFO_MSG("INIT", "Shared RTSS RX mailbox init successfully");
-
-	/* Start RX thread */
-	LOG_INFO_MSG("INIT", "Starting RX thread for RTSS mailbox");
-	bRxThreadRunning = 1;
-	ret = pthread_create(&RxThreadHandle, NULL, RxThreadHandler, NULL);
-	if (ret != 0) {
-		LOG_ERROR_MSG("INIT", "Failed to create RX thread: %d", ret);
-		rtss_mb_close_shared(&pTxHandle);
-		rtss_mb_close_shared(&pRxHandle);
-		return -1;
-	}
-	LOG_INFO_MSG("INIT", "RX thread started successfully");
 
 	/* Initialize each CAN controller */
 	for (i = 0; i < MAX_CAN_CONTROLLERS; i++) {
@@ -579,14 +583,14 @@ static int initialize_daemon(void)
 		ret = setup_socket_listener(i);
 		if (ret != 0) {
 			LOG_ERROR_MSG("INIT", "Failed to setup socket for controller %d", i);
-			return -1;
+			return ret;
 		}
 
 		/* Initialize RTSS connection (now a no-op) */
 		ret = initialize_rtss_connection(i);
 		if (ret != 0) {
 			LOG_ERROR_MSG("INIT", "Failed to initialize RTSS connection for controller %d", i);
-			return -1;
+			return ret;
 		}
 
 		/* Configure default baud rate */
@@ -600,6 +604,15 @@ static int initialize_daemon(void)
 	}
 
 	LOG_INFO_MSG("INIT", "All controllers initialized");
+	atomic_store(&bRxThreadRunning, 1);
+	ret = pthread_create(&RxThreadHandle, NULL, RxThreadHandler, NULL);
+	if (ret != 0) {
+		atomic_store(&bRxThreadRunning, 0);
+		LOG_ERROR_MSG("INIT", "Failed to create RX thread: %d", ret);
+		return -ret;
+	}
+	rx_thread_started = true;
+	LOG_INFO_MSG("INIT", "RX thread started successfully");
 	return 0;
 }
 
@@ -617,7 +630,7 @@ static int setup_socket_listener(int controller_id)
 {
 	struct can_controller_state *ctrl = &g_daemon_state.controllers[controller_id];
 	struct sockaddr_can addr;
-	struct ifreq ifr;
+	struct ifreq ifr = {0};
 	int canfd_on = 1;
 	int ret;
 
@@ -626,30 +639,33 @@ static int setup_socket_listener(int controller_id)
 	/* Create CAN socket */
 	ctrl->socket_fd = socket(PF_CAN, SOCK_RAW, CAN_RAW);
 	if (ctrl->socket_fd < 0) {
+		int err = errno;
 		LOG_SYS_ERROR("SOCKET", "Failed to create CAN socket");
-		return -1;
+		return -err;
 	}
 
 	/* Enable CAN FD support - MANDATORY for this platform */
-	ret = setsockopt(ctrl->socket_fd, SOL_CAN_RAW, CAN_RAW_FD_FRAMES,
-			 &canfd_on, sizeof(canfd_on));
+	ret = setsockopt(ctrl->socket_fd, SOL_CAN_RAW, CAN_RAW_FD_FRAMES, &canfd_on,
+			 (socklen_t)sizeof(canfd_on));
 	if (ret < 0) {
+		int err = errno;
 		LOG_SYS_ERROR("SOCKET", "Failed to enable CAN-FD (MANDATORY for this platform)");
 		close(ctrl->socket_fd);
 		ctrl->socket_fd = -1;
-		return -1;
+		return -err;
 	}
 
 	LOG_INFO_MSG("SOCKET", "CAN-FD mode enabled for %s (classical CAN disabled)", ctrl->vcan_name);
 
 	/* Get interface index */
-	strlcpy(ifr.ifr_name, ctrl->vcan_name, sizeof(ifr.ifr_name));
-	ret = ioctl(ctrl->socket_fd, SIOCGIFINDEX, &ifr);
+	snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", ctrl->vcan_name);
+	ret = ioctl(ctrl->socket_fd, (unsigned long)SIOCGIFINDEX, &ifr);
 	if (ret < 0) {
+		int err = errno;
 		LOG_SYS_ERROR("SOCKET", "Failed to get interface index");
 		close(ctrl->socket_fd);
 		ctrl->socket_fd = -1;
-		return -1;
+		return -err;
 	}
 
 	/* Bind socket to interface */
@@ -657,12 +673,13 @@ static int setup_socket_listener(int controller_id)
 	addr.can_family = AF_CAN;
 	addr.can_ifindex = ifr.ifr_ifindex;
 
-	ret = bind(ctrl->socket_fd, (struct sockaddr *)&addr, sizeof(addr));
+	ret = bind(ctrl->socket_fd, (struct sockaddr *)&addr, (socklen_t)sizeof(addr));
 	if (ret < 0) {
+		int err = errno;
 		LOG_SYS_ERROR("SOCKET", "Failed to bind socket");
 		close(ctrl->socket_fd);
 		ctrl->socket_fd = -1;
-		return -1;
+		return -err;
 	}
 
 	/* Add socket to file descriptor set */
@@ -711,13 +728,14 @@ static int process_incoming_can_frame(int controller_id)
 	/* Read CAN frame from socket */
 	nbytes = read(ctrl->socket_fd, &frame, sizeof(frame));
 	if (nbytes < 0) {
+		int err = errno;
 		LOG_SYS_ERROR("SOCKET", "Failed to read CAN frame");
-		return -1;
+		return -err;
 	}
 
 	if (nbytes < (ssize_t)sizeof(struct can_frame)) {
 		LOG_ERROR_MSG("SOCKET", "Received incomplete CAN frame (%zd bytes)", nbytes);
-		return -1;
+		return -EMSGSIZE;
 	}
 
 	/* Log the received frame */
@@ -730,14 +748,14 @@ static int process_incoming_can_frame(int controller_id)
 	ret = convert_socketcan_to_mailbox_packet(&frame, &packet, controller_id, nbytes);
 	if (ret != 0) {
 		LOG_ERROR_MSG("CONVERT", "Failed to convert frame to packet: %d", ret);
-		return -1;
+		return ret;
 	}
 
 	/* Send packet to RTSS */
 	ret = send_packet_to_rtss(&packet, controller_id);
 	if (ret != 0) {
 		LOG_ERROR_MSG("RTSS", "Failed to send packet to RTSS: %d", ret);
-		return -1;
+		return ret;
 	}
 
 	LOG_DEBUG_MSG("PROCESS", "Successfully processed frame on controller %d", controller_id);
@@ -778,16 +796,16 @@ static int convert_socketcan_to_mailbox_packet(const struct canfd_frame *frame,
 	}
 
 	/* Set controller ID and command */
-	packet->controller_id = controller_id;
+	packet->controller_id = (uint8_t)controller_id;
 	packet->cmd = CAN_MAILBOX_TX;
 	/* Hardware Object ID mapping:
 	 * Controller 0->0, 1->5, 2->10, 3->15,
 	 * 4->20, 5->25, 6->30, 7->35
 	 */
 	if (g_daemon_state.controllers[controller_id].use_txfifo)
-		packet->hth_object = controller_id * 5 + 1;
+		packet->hth_object = (uint16_t)(controller_id * 5 + 1);
 	else
-		packet->hth_object = controller_id * 5;
+		packet->hth_object = (uint16_t)(controller_id * 5);
 
 	/* Convert CAN ID */
 	packet->data.can_msg.mid = frame->can_id & CAN_EFF_MASK;
@@ -803,12 +821,12 @@ static int convert_socketcan_to_mailbox_packet(const struct canfd_frame *frame,
 	if (frame->len > CAN_MAILBOX_MAX_DATA_LEN) {
 		LOG_ERROR_MSG("CONVERT", "CAN-FD frame data length too large: %d (max %d)",
 			      frame->len, CAN_MAILBOX_MAX_DATA_LEN);
-		return -1;
+		return -EMSGSIZE;
 	}
 	packet->data.can_msg.len = frame->len;
 
 	/* Copy data */
-	memcpy(packet->data.can_msg.data, frame->data, frame->len);
+	memcpy(packet->data.can_msg.data, frame->data, (size_t)frame->len);
 
 	/* Log the CAN-FD conversion */
 	LOG_DEBUG_MSG("CONVERT", "CAN-FD frame converted: ID=0x%X, len=%d, BRS=%d, ESI=%d",
@@ -834,18 +852,19 @@ static int convert_socketcan_to_mailbox_packet(const struct canfd_frame *frame,
 static int send_packet_to_rtss(const struct can_mb_packet *packet, int controller_id)
 {
 	int ret;
+	struct can_mb_packet writable_packet = *packet;
 
 	/* Validate shared TX handle */
 	if (pTxHandle == NULL) {
 		LOG_ERROR_MSG("RTSS", "Shared RTSS TX handle not initialized");
-		return -1;
+		return -ENODEV;
 	}
 
 	/* Send packet using shared TX handle via rtss_mb_wrapper */
-	ret = rtss_mb_write_shared(pTxHandle, (void *)packet, sizeof(*packet));
+	ret = rtss_mb_write_shared(pTxHandle, &writable_packet, sizeof(writable_packet));
 	if (ret < 0) {
 		LOG_ERROR_MSG("RTSS", "Failed to write to RTSS mailbox: %d", ret);
-		return -1;
+		return ret;
 	}
 
 	/* Log successful packet transmission to RTSS */
@@ -872,12 +891,12 @@ static int configure_can_baudrate(int controller_id, enum can_baud_config baud_c
 
 	if (!is_valid_baud_config(baud_config)) {
 		LOG_ERROR_MSG("BAUD", "Invalid baud configuration: %d", baud_config);
-		return -1;
+		return -EINVAL;
 	}
 
 	/* Create baud rate configuration packet */
 	memset(&packet, 0, sizeof(packet));
-	packet.controller_id = controller_id;
+	packet.controller_id = (uint8_t)controller_id;
 	packet.cmd = CAN_MAILBOX_SET_BAUDRATE;
 	packet.data.baudrate = baud_config;
 
@@ -885,7 +904,7 @@ static int configure_can_baudrate(int controller_id, enum can_baud_config baud_c
 	ret = send_packet_to_rtss(&packet, controller_id);
 	if (ret != 0) {
 		LOG_ERROR_MSG("BAUD", "Failed to send baud config to RTSS: %d", ret);
-		return -1;
+		return ret;
 	}
 
 	ctrl->current_baud_config = baud_config;
@@ -908,6 +927,7 @@ static int ConvertMailboxPacketToSocketcan(const struct can_mb_packet *pPacket,
 					   struct canfd_frame *pFrame,
 					   int nControllerId)
 {
+	(void)nControllerId;
 	/* Clear the frame structure */
 	memset(pFrame, 0, sizeof(*pFrame));
 
@@ -930,12 +950,12 @@ static int ConvertMailboxPacketToSocketcan(const struct can_mb_packet *pPacket,
 	if (pPacket->data.can_msg.len > CAN_MAILBOX_MAX_DATA_LEN) {
 		LOG_ERROR_MSG("CONVERT", "Mailbox packet data length too large: %d (max %d)",
 			      pPacket->data.can_msg.len, CAN_MAILBOX_MAX_DATA_LEN);
-		return -1;
+		return -EMSGSIZE;
 	}
 	pFrame->len = pPacket->data.can_msg.len;
 
 	/* Copy data */
-	memcpy(pFrame->data, pPacket->data.can_msg.data, pPacket->data.can_msg.len);
+	memcpy(pFrame->data, pPacket->data.can_msg.data, (size_t)pPacket->data.can_msg.len);
 
 	LOG_DEBUG_MSG("CONVERT", "Mailbox packet converted to CAN-FD frame: ID=0x%X, len=%d, BRS=%d, ESI=%d",
 		      pFrame->can_id & CAN_EFF_MASK, pFrame->len,
@@ -945,18 +965,6 @@ static int ConvertMailboxPacketToSocketcan(const struct can_mb_packet *pPacket,
 	return 0;
 }
 
-/*
- * @brief RX thread handler
- *
- * Continuously reads packets from the shared RTSS RX mailbox channel and
- * forwards them to the appropriate SocketCAN interface based on controller_id.
- * This implements the RX path: RTSS → Daemon → SocketCAN.
- *
- * Uses a timeout-based read to allow graceful shutdown when Ctrl+C is pressed.
- *
- * @param pArg Thread argument
- * @return NULL
- */
 static void *RxThreadHandler(void *pArg)
 {
 	struct can_mb_packet packet;
@@ -970,11 +978,11 @@ static void *RxThreadHandler(void *pArg)
 
 	LOG_INFO_MSG("RX_THREAD", "RX thread started, listening on shared RTSS RX channel");
 
-	for (;;) {
+	while (atomic_load(&bRxThreadRunning)) {
 		/* Blocking read; bRxThreadRunning checked after each return */
 		ret = rtss_mb_read_shared(pRxHandle, &packet, sizeof(packet));
 
-		if (!bRxThreadRunning)
+		if (!atomic_load(&bRxThreadRunning))
 			break;
 
 		if (ret < 0) {
@@ -1063,38 +1071,34 @@ static void *RxThreadHandler(void *pArg)
  */
 static void signal_handler(int sig)
 {
-	int i;
-	int ret;
+	if (sig == SIGTERM || sig == SIGINT)
+		shutdown_requested = 1;
+	else if (sig == SIGHUP)
+		reload_requested = 1;
+}
 
-	switch (sig) {
-	case SIGTERM:
-	case SIGINT:
-		LOG_INFO_MSG("SIGNAL", "Received shutdown signal (%d)", sig);
+static void handle_pending_signals(void)
+{
+	int i;
+
+	if (shutdown_requested) {
+		LOG_INFO_MSG("SIGNAL", "Received shutdown request");
 		g_daemon_state.running = 0;
-		break;
-	case SIGHUP:
-		LOG_INFO_MSG("SIGNAL", "Received SIGHUP, reloading configuration");
-		/* Reload configuration file */
-		ret = load_configuration(CONFIG_FILE_PATH);
-		if (ret != 0)
-			LOG_ERROR_MSG("SIGNAL", "cfg file parsing error, keep current settings");
-		else {
-			for (i = 0; i < MAX_CAN_CONTROLLERS; i++) {
-				struct can_controller_state *ctrl = &g_daemon_state.controllers[i];
-				if (ctrl->is_enabled) {
-					if (configure_can_baudrate(i, ctrl->current_baud_config) == 0) {
-						LOG_INFO_MSG("SIGNAL", "Reconfigured controller %d baud rate", i);
-					} else {
-						LOG_WARN_MSG("SIGNAL", "Failed to reconfigure controller %d baud rate", i);
-					}
-				}
-			}
-		}
-		break;
-	default:
-		LOG_WARN_MSG("SIGNAL", "Received unexpected signal: %d", sig);
-		break;
+		return;
 	}
+	if (!reload_requested)
+		return;
+	reload_requested = 0;
+	LOG_INFO_MSG("SIGNAL", "Reloading configuration after SIGHUP");
+	if (load_configuration(CONFIG_FILE_PATH) != 0) {
+		LOG_ERROR_MSG("SIGNAL", "Configuration reload failed; keeping current settings");
+		return;
+	}
+	for (i = 0; i < MAX_CAN_CONTROLLERS; i++)
+		if (g_daemon_state.controllers[i].is_enabled &&
+		    configure_can_baudrate(i, g_daemon_state.controllers[i].current_baud_config) !=
+			0)
+			LOG_WARN_MSG("SIGNAL", "Failed to reconfigure controller %d baud rate", i);
 }
 
 /*
@@ -1105,6 +1109,7 @@ static void signal_handler(int sig)
 static void cleanup_daemon(void)
 {
 	int i;
+	int ret;
 
 	LOG_INFO_MSG("CLEANUP", "Cleaning up daemon resources");
 
@@ -1114,12 +1119,20 @@ static void cleanup_daemon(void)
 	 *    library uses a POSIX cancellation point (e.g. read/poll syscall).
 	 *    It is a no-op backstop for mailbox implementations that do not.
 	 */
-	if (RxThreadHandle) {
+	if (rx_thread_started) {
 		LOG_INFO_MSG("CLEANUP", "Stopping RX thread");
-		bRxThreadRunning = 0;
-		pthread_cancel(RxThreadHandle);
-		pthread_join(RxThreadHandle, NULL);
-		RxThreadHandle = 0;
+		atomic_store(&bRxThreadRunning, 0);
+		ret = pthread_cancel(RxThreadHandle);
+		if (ret != 0 && ret != ESRCH)
+			LOG_ERROR_MSG("CLEANUP", "Failed to cancel RX thread: %s", strerror(ret));
+		ret = pthread_join(RxThreadHandle, NULL);
+		if (ret != 0) {
+			LOG_FATAL_MSG("CLEANUP",
+				      "Failed to join RX thread: %s; keeping its resources open",
+				      strerror(ret));
+			return;
+		}
+		rx_thread_started = false;
 		LOG_INFO_MSG("CLEANUP", "RX thread stopped");
 	}
 
@@ -1173,7 +1186,8 @@ static int parse_command_line(int argc, char *argv[])
 	g_daemon_state.log_config.destinations = LOG_DEST_SYSLOG;
 	g_daemon_state.log_config.enable_timestamps = 1;
 	g_daemon_state.log_config.enable_colors = 0;
-	strlcpy(g_daemon_state.log_config.log_file_path, "/var/log/can_mb_daemon.log", sizeof(g_daemon_state.log_config.log_file_path));
+	snprintf(g_daemon_state.log_config.log_file_path,
+		 sizeof(g_daemon_state.log_config.log_file_path), "/var/log/can_mb_daemon.log");
 	g_daemon_state.log_config.max_file_size = 10 * 1024 * 1024; /* 10MB */
 
 	while ((opt = getopt_long(argc, argv, "dc:h", long_options, NULL)) != -1) {
@@ -1192,7 +1206,7 @@ static int parse_command_line(int argc, char *argv[])
 			exit(EXIT_SUCCESS);
 		default:
 			print_usage(argv[0]);
-			return -1;
+			return -EINVAL;
 		}
 	}
 
@@ -1237,12 +1251,19 @@ static int load_configuration(const char *config_file)
 	int parse_errors = 0;
 	int i;
 	int active_controllers = 0;
+	int baud_configs[MAX_CAN_CONTROLLERS], txfifo[MAX_CAN_CONTROLLERS];
+	int previous_active = g_daemon_state.active_controllers;
 	int ret;
 
 	LOG_INFO_MSG("CONFIG", "Loading configuration from %s", config_file);
+	for (i = 0; i < MAX_CAN_CONTROLLERS; i++) {
+		baud_configs[i] = g_daemon_state.controllers[i].current_baud_config;
+		txfifo[i] = g_daemon_state.controllers[i].use_txfifo;
+	}
 
 	fp = fopen(config_file, "r");
 	if (!fp) {
+		int err = errno;
 		LOG_ERROR_MSG("CONFIG", "Config file %s open failed", config_file);
 		/* Show default baud rates for all controllers */
 		for (i = 0; i < MAX_CAN_CONTROLLERS; i++) {
@@ -1251,10 +1272,10 @@ static int load_configuration(const char *config_file)
 				      g_daemon_state.controllers[i].current_baud_config,
 				      get_baud_config_description(g_daemon_state.controllers[i].current_baud_config));
 		}
-		return -1;
+		return -err;
 	}
 
-	while (fgets(line, sizeof(line), fp)) {
+	while (fgets(line, (int)sizeof(line), fp)) {
 		line_number++;
 		/* Skip comments and empty lines */
 		if (line[0] == '#' || line[0] == '\n' || line[0] == '[')
@@ -1280,7 +1301,7 @@ static int load_configuration(const char *config_file)
 				continue;
 			}
 			/* Both valid - apply configuration */
-			g_daemon_state.controllers[controller_id].current_baud_config = baud_config;
+			baud_configs[controller_id] = baud_config;
 			LOG_INFO_MSG("CONFIG", "Controller %d: baud config = %d (%s)",
 				    controller_id, baud_config,
 				    get_baud_config_description(baud_config));
@@ -1299,7 +1320,7 @@ static int load_configuration(const char *config_file)
 					    line_number, baud_config, controller_id);
 				parse_errors++;
 			} else {
-				g_daemon_state.controllers[controller_id].use_txfifo = baud_config;
+				txfifo[controller_id] = baud_config;
 				LOG_INFO_MSG("CONFIG", "Controller %d: TX buffer type = %s",
 					    controller_id, baud_config ? "TxFIFO" : "TxBuffer");
 			}
@@ -1331,11 +1352,22 @@ static int load_configuration(const char *config_file)
 	if (ret != 0)
 		return ret;
 
+	if (rx_thread_started) {
+		if (g_daemon_state.active_controllers != previous_active)
+			LOG_WARN_MSG("CONFIG", "Controller count change requires a daemon restart");
+		g_daemon_state.active_controllers = previous_active;
+	}
+
 	active_controllers = g_daemon_state.active_controllers;
 	/* Internal VCAN nodes follow the active user VCAN nodes. */
 	for (i = 0; i < MAX_CAN_CONTROLLERS; i++) {
-		g_daemon_state.controllers[i].is_enabled = (i < active_controllers);
-		g_daemon_state.controllers[i].vcan_base_index = active_controllers;
+		g_daemon_state.controllers[i].current_baud_config =
+		    (enum can_baud_config)baud_configs[i];
+		g_daemon_state.controllers[i].use_txfifo = txfifo[i];
+		if (!rx_thread_started) {
+			g_daemon_state.controllers[i].is_enabled = (i < active_controllers);
+			g_daemon_state.controllers[i].vcan_base_index = active_controllers;
+		}
 	}
 
 	LOG_INFO_MSG("CONFIG", "Active controllers: %d, Disabled controllers: %d",
@@ -1357,12 +1389,14 @@ static int select_active_controllers_from_model(void)
 
 	fp = fopen(DEVICE_TREE_MODEL_PATH, "rb");
 	if (!fp) {
-		LOG_ERROR_MSG("BOARD", "Unable to open %s: %s",
-			      DEVICE_TREE_MODEL_PATH, strerror(errno));
-		return -1;
+		int err = errno;
+
+		LOG_ERROR_MSG("BOARD", "Unable to open %s: %s", DEVICE_TREE_MODEL_PATH,
+			      strerror(err));
+		return -err;
 	}
 
-	model_len = fread(model, 1, sizeof(model) - 1, fp);
+	model_len = fread(model, (size_t)1, sizeof(model) - 1, fp);
 	if (ferror(fp)) {
 		LOG_ERROR_MSG("BOARD", "Failed to read %s", DEVICE_TREE_MODEL_PATH);
 		fclose(fp);
