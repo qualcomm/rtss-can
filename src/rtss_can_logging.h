@@ -1,5 +1,5 @@
+/* SPDX-License-Identifier: BSD-3-Clause */
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
-// SPDX-License-Identifier: BSD-3-Clause
 
 /**
  * @file rtss_can_logging.h
@@ -91,7 +91,7 @@ void log_cleanup(void);
  * This is the core logging function used by all other log functions.
  *
  * @param level Log level (DEBUG, INFO, WARN, ERROR, FATAL)
- * @param component Component name (e.g., "DAEMON", "SOCKET", "MAILBOX")
+ * @param component Name (e.g., "DAEMON", "SOCKET", "MAILBOX")
  * @param format Printf-style format string
  * @param ... Variable arguments for format string
  */
@@ -105,7 +105,7 @@ void log_message(enum log_level level, const char *component, const char *format
  *
  * @param level Log level
  * @param frame Pointer to CAN frame structure
- * @param direction Direction string ("TX", "RX", "FORWARD")
+ * @param direction Traffic direction ("TX", "RX", "FORWARD")
  * @param controller_id CAN controller ID (0-7)
  */
 void log_can_frame(enum log_level level, const struct can_frame *frame,
@@ -118,7 +118,7 @@ void log_can_frame(enum log_level level, const struct can_frame *frame,
  *
  * @param level Log level
  * @param frame Pointer to CAN FD frame structure
- * @param direction Direction string ("TX", "RX", "FORWARD")
+ * @param direction Traffic direction ("TX", "RX", "FORWARD")
  * @param controller_id CAN controller ID (0-7)
  */
 void log_canfd_frame(enum log_level level, const struct canfd_frame *frame,
@@ -132,7 +132,7 @@ void log_canfd_frame(enum log_level level, const struct canfd_frame *frame,
  *
  * @param level Log level
  * @param packet Pointer to mailbox packet structure
- * @param operation Operation string ("SEND", "RECV", "PROCESS")
+ * @param operation Action string ("SEND", "RECV", "PROCESS")
  * @param vcan_name VCAN interface name (e.g., "vcan8")
  */
 void log_mailbox_packet(enum log_level level, const struct can_mb_packet *packet,
@@ -145,8 +145,8 @@ void log_mailbox_packet(enum log_level level, const struct can_mb_packet *packet
  * and its string description.
  *
  * @param level Log level
- * @param component Component name
- * @param operation Operation that failed
+ * @param component Name
+ * @param operation Action that failed
  */
 void log_system_error(enum log_level level, const char *component,
 		      const char *operation);
@@ -158,8 +158,8 @@ void log_system_error(enum log_level level, const char *component,
  *
  * @param level Log level
  * @param interface_name Interface name (e.g., "vcan8")
- * @param operation Operation performed ("CREATE", "DELETE", "CONFIG")
- * @param status Status of operation ("SUCCESS", "FAILED")
+ * @param operation Action performed ("CREATE", "DELETE", "CONFIG")
+ * @param status Outcome of operation ("SUCCESS", "FAILED")
  */
 void log_interface_info(enum log_level level, const char *interface_name,
 			const char *operation, const char *status);
@@ -202,14 +202,10 @@ enum log_level log_string_to_level(const char *level_str);
 /**
  * @brief Debug logging macro
  *
- * Logs a debug message. Only compiled in debug builds.
+ * Logs a debug message when the runtime log level allows it.
  */
-#ifdef DEBUG
 #define LOG_DEBUG_MSG(component, format, ...) \
 	log_message(CAN_LOG_DEBUG, component, format, ##__VA_ARGS__)
-#else
-#define LOG_DEBUG_MSG(component, format, ...) do {} while (0)
-#endif
 
 /**
  * @brief Info logging macro
